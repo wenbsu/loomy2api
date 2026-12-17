@@ -47,6 +47,26 @@ def cmd_serve(cfg, args) -> int:
     return 0
 
 
+def cmd_serve_with_bootstrap(args) -> int:
+    """serve 的入口包装：首启自举 config.json（含随机 api_key，只打印一次）。"""
+    from .config import ensure_config
+    path, new_key = ensure_config(args.config)
+    if new_key:
+        print("=" * 72)
+        print("首次启动：已自动生成 config.json，并生成了一个随机网关 API Key。")
+        print("  请立刻保存下面这串 Key —— 它只显示这一次（不会写进日志）：")
+        print()
+        print(f"    {new_key}")
+        print()
+        print(f"  配置文件：{path}（已在 .gitignore 中）")
+        print("=" * 72)
+    cfg = load_config(args.config)
+    if args.port:
+        cfg["port"] = args.port
+    serve(cfg)
+    return 0
+
+
 def cmd_accounts(cfg, args) -> int:
     pool = _pool(cfg)
     for acc in pool.accounts:
@@ -55,10 +75,10 @@ def cmd_accounts(cfg, args) -> int:
     snap = pool.snapshot()
     print(f"策略 {snap['strategy']} · 账号 {snap['count']} 个 · 可用 {snap['usable']} 个")
     print("-" * 78)
-    header = f"{'名称':<18}{'可用积分':>10}{'剩余天数':>10}{'请求':>6}{'扣分':>7}  状态"
+    header = f"{'名称':<18}{'可用积分':>10}{'服役天数':>10}{'请求':>6}{'扣分':>7}  状态"
     print(header)
     for acc in pool.accounts:
-        days = f"{acc.days_left:.1f}" if acc.days_left is not None else "-"
+        days = f"{acc.session_age_days:.1f}" if acc.session_age_days is not None else "-"
         state = "正常"
         if not acc.enabled:
             state = "已禁用"
@@ -120,7 +140,7 @@ def cmd_login(cfg, args) -> int:
             pool.ensure_session(acc, force=True)
             pool.refresh_quota(acc)
             print(f"✓ {acc.name}: userid={acc.userid} session={acc.session[:8]}… "
-                  f"剩余 {(acc.days_left or 0):.1f} 天 · {_human_quota(acc)}")
+                  f"已服役 {(acc.session_age_days or 0):.1f} 天 · {_human_quota(acc)}")
         except (AccountError, PoolError) as exc:
             failed += 1
             print(f"✗ {acc.name}: {exc}")
@@ -267,7 +287,9 @@ def cmd_chat(cfg, args) -> int:
     client = ModelGateway(cfg)
     acc = pool.acquire()
     payload = {
-        "model": args.model or cfg.get("default_model") or C.DEFAULT_MODEL,
+        # CLI 直调上游，不走 resolve_model 的请求路径：这里必须先翻回上游 id，
+        # 否则默认模型（对外官方 id deepseek-v4.1-flash-1017）会静默回落到 spark-x2.6。
+        "model": client.resolve_model(args.model or cfg.get("default_model") or C.DEFAULT_MODEL),
         "messages": [{"role": "user", "content": args.prompt}],
         "stream": False,
     }
@@ -372,6 +394,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     cfg = load_config(args.config)
     try:
+        if getattr(args, "cmd", "") == "serve":
+            # serve 走自举入口（首启生成 config.json + 随机 Key）
+            return cmd_serve_with_bootstrap(args)
         return args.func(cfg, args)
     except KeyboardInterrupt:
         return 130

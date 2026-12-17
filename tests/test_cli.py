@@ -93,6 +93,12 @@ class CliTestCase(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("serve", buf.getvalue())
 
+    def test_onboarding_command_is_registered(self):
+        args = cli.build_parser().parse_args(["onboarding", "a"])
+        self.assertEqual(args.cmd, "onboarding")
+        self.assertEqual(args.names, ["a"])
+        self.assertIs(args.func, cli.cmd_onboarding)
+
     def test_cli_survives_legacy_console_encoding(self):
         """Windows CI runs with a legacy codepage (cp1252), and every message
         we print is UTF-8 — the CLI must force UTF-8 instead of dying."""
@@ -103,7 +109,8 @@ class CliTestCase(unittest.TestCase):
         env = dict(os.environ, PYTHONIOENCODING="cp1252",
                    LOOMY_ACCOUNTS_FILE=str(self.dir / "accounts.json"),
                    LOOMY_LOG_DIR=str(self.dir / "logs"))
-        for args in (["--help"], ["-c", str(self.cfg_file), "accounts"]):
+        for args in (["--help"], ["onboarding", "--help"],
+                     ["-c", str(self.cfg_file), "accounts"]):
             proc = subprocess.run([sys.executable, "-m", "loomy2api", *args],
                                   capture_output=True, env=env,
                                   cwd=str(Path(__file__).resolve().parent.parent))

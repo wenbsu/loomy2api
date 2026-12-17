@@ -105,6 +105,9 @@ class FakeUpstream:
         self.exhausted_sessions: List[str] = []
         #: model-id substring → (status, message); simulates upstream hiccups
         self.reject_with: Dict[str, Any] = {}
+        #: when set, chat responses report this model instead of the requested
+        #: one — simulates the upstream silently falling back to another model
+        self.serve_model: Optional[str] = None
         self.calls: List[Dict[str, Any]] = []
         self.models_payload = {
             "object": "list",
@@ -113,6 +116,16 @@ class FakeUpstream:
                       "capabilities": {"reasoning": True, "function_calling": True}}],
         }
         self.quota = {"balance": 100, "dailyBalance": 50, "availableBalance": 150}
+        #: token -> {task_key: completed}; onboarding state is per account session
+        self.onboarding_tasks: Dict[str, Dict[str, bool]] = {}
+        self.onboarding_auth_errors: set = set()
+        self.onboarding_balances: Dict[str, int] = {}
+        #: 首块延迟（秒）：发完响应头后、发第一块 SSE 前先睡这么久，
+        #: 模拟上游慢 prefill（头快、首字慢），供真流式心跳测试用。
+        self.stream_delay = 0.0
+        #: 响应头延迟（秒）：发响应头之前先睡，模拟大 prompt 上游
+        #: prefill 期间迟迟不回头（2026-12-15 stream 全灭的形态）。
+        self.header_delay = 0.0
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port = 0
@@ -186,6 +199,19 @@ class FakeUpstream:
                     return fake._send_json(self, {
                         "code": "000000", "desc": "成功",
                         "data": dict(fake.quota, list=[])})
+                if path.endswith("/onboarding/tasks"):
+                    if token in fake.onboarding_auth_errors:
+                        return fake._send_json(self, {
+                            "code": "100002", "desc": "session expired",
+                            "data": None})
+                    return fake._send_json(self, {
+                        "code": "000000", "desc": "ok",
+                        "data": {
+                            "tasks": dict(fake.onboarding_tasks.get(token, {})),
+                            "earned": 0,
+                            "total": 10000,
+                        },
+                    })
                 return fake._reject(self, 404, "not found")
 
             def do_POST(self):                          # noqa: N802
@@ -198,16 +224,41 @@ class FakeUpstream:
                 if token in fake.exhausted_sessions:
                     return fake._reject(self, 402, "insufficient points")
 
+                if path.endswith("/onboarding/tasks/complete"):
+                    if token in fake.onboarding_auth_errors:
+                        return fake._send_json(self, {
+                            "code": "100002", "desc": "session expired",
+                            "data": None})
+                    from loomy2api.onboarding import TASK_POINTS
+
+                    key = str(body.get("key") or "")
+                    tasks = fake.onboarding_tasks.setdefault(token, {})
+                    already = tasks.get(key) is True
+                    if not already:
+                        fake.onboarding_balances[token] = (
+                            fake.onboarding_balances.get(token, 0)
+                            + TASK_POINTS.get(key, 0)
+                        )
+                    tasks[key] = True
+                    return fake._send_json(self, {
+                        "code": "000000", "desc": "ok",
+                        "data": {
+                            "alreadyCompleted": already,
+                            "balance": fake.onboarding_balances.get(token, 0),
+                        },
+                    })
+
                 if path.endswith("/chat/completions"):
                     model = body.get("model", "fake-model")
                     for needle, (status, message) in fake.reject_with.items():
                         if needle in str(model):
                             return fake._reject(self, status, message)
+                    served = fake.serve_model or model
                     if body.get("stream"):
-                        return self._stream(model)
+                        return self._stream(served)
                     return fake._send_json(self, {
                         "id": "chatcmpl-fake", "object": "chat.completion",
-                        "model": model,
+                        "model": served,
                         "choices": [{"index": 0, "message": {
                             "role": "assistant",
                             "content": f"echo:{body.get('messages', [{}])[-1].get('content')}"},
@@ -222,10 +273,14 @@ class FakeUpstream:
                 return fake._reject(self, 404, "not found")
 
             def _stream(self, model: str) -> None:
+                if fake.header_delay:
+                    time.sleep(fake.header_delay)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                if fake.stream_delay:
+                    time.sleep(fake.stream_delay)
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"role": "assistant",
                                                         "reasoning_content": "think "}}]},
@@ -286,17 +341,52 @@ class FakeAccountClient:
         return account
 
     # SMS helper used by the CLI paths
-    def send_sms_code(self, phone, identity=None):
+    def send_sms_code(self, phone, identity=None, proxy=None):
+        self.sms_sent = getattr(self, "sms_sent", [])
+        self.sms_sent.append(phone)
         return {"code": "000000", "data": {"msgid": "msgid-test"}}
 
-    def login_by_sms(self, phone, code, msgid, identity=None):
+    def login_by_sms(self, phone, code, msgid, identity=None, proxy=None):
+        self.sms_verified = getattr(self, "sms_verified", [])
+        self.sms_verified.append((phone, code, msgid))
         return {"session": "sms-session", "userid": "uid-sms", "phone": phone}
 
-    def login_by_password(self, loginid, password, identity=None):
+    def login_by_password(self, loginid, password, identity=None, proxy=None):
         return {"session": "pwd-session", "userid": f"uid-{loginid}", "phone": loginid}
 
-    def get_public_key(self, identity=None):
+    def get_public_key(self, identity=None, proxy=None):
         return "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDN", "rcode-test"
+
+    # -- 微信第三方登录（客户端 §3.2.7 四步流程）--------------------------
+    #: 测试可改：bind=1 表示该微信已绑手机号（走 skip），bind=0 走绑手机流程
+    wechat_bind = "1"
+    wechat_rcode = "rcode-wechat-test"
+    wechat_fail_code = ""            # 非空时，这个 code 会被判为鉴权失败
+
+    def bind_auth_third_account(self, code, third_type="wx", identity=None, proxy=None):
+        self.wechat_auths = getattr(self, "wechat_auths", [])
+        self.wechat_auths.append((code, third_type))
+        if self.wechat_fail_code and code == self.wechat_fail_code:
+            from loomy2api.account import AccountError
+            raise AccountError("第三方鉴权失败", code="THIRD_AUTH_FAILED")
+        return {"bind": self.wechat_bind, "rcode": self.wechat_rcode}
+
+    def bind_send_msg(self, rcode, phone, ccode="86", expire=300,
+                      identity=None, proxy=None):
+        self.wechat_sms = getattr(self, "wechat_sms", [])
+        self.wechat_sms.append((rcode, phone))
+        return {"msgid": "msgid-wechat-test"}
+
+    def bind_check_code(self, rcode, mcode, msgid, expire=0,
+                        identity=None, proxy=None):
+        self.wechat_verified = getattr(self, "wechat_verified", [])
+        self.wechat_verified.append((rcode, mcode, msgid))
+        return {"session": "wx-session", "userid": "uid-wx", "phone": "13800000009"}
+
+    def bind_skip(self, rcode, expire=0, identity=None, proxy=None):
+        self.wechat_skips = getattr(self, "wechat_skips", [])
+        self.wechat_skips.append(rcode)
+        return {"session": "wx-session", "userid": "uid-wx", "phone": ""}
 
 
 def write_accounts(path: Path, accounts: List[Dict[str, Any]]) -> None:

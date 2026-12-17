@@ -74,8 +74,20 @@ class TestPanelPage(PanelHarness, unittest.TestCase):
         body = response.read().decode("utf-8")
         self.assertEqual(status, 200)
         self.assertIn("loomy2api", body)
-        self.assertIn("/api/panel/state", body)
+        # 页面骨架：左侧标签导航 + **内联脚本**（单文件，缓存只看 HTML 一个入口）
+        self.assertIn('data-view="accounts"', body)
+        self.assertIn("/* loomy2api panel v", body)      # 内联标记 + 构建指纹
+        self.assertNotIn('<script src="/panel/app.js"', body)
         self.assertIn("text/html", response.headers["Content-Type"])
+
+    def test_panel_js_is_served(self):
+        status, response = self.get("/panel/app.js")
+        body = response.read().decode("utf-8")
+        self.assertEqual(status, 200)
+        self.assertIn("/api/panel/state", body)      # 脚本里引用的接口
+        self.assertIn("/api/panel/usage", body)
+        self.assertIn("/api/panel/proxies", body)
+        self.assertIn("javascript", response.headers["Content-Type"])
 
     def test_root_serves_the_page(self):
         status, response = self.get("/")
@@ -111,7 +123,8 @@ class TestPanelState(PanelHarness, unittest.TestCase):
     def test_state_reports_config(self):
         _s, payload = self.get_json("/api/panel/state")
         cfg = payload["config"]
-        self.assertEqual(cfg["strategy"], "balance")
+        # 默认策略改为 weighted（三因子加权随机，防惊群）；balance 仍可用
+        self.assertEqual(cfg["strategy"], "weighted")
         self.assertEqual(cfg["identity_mode"], "per_account")
         self.assertFalse(cfg["auth_required"])
 
@@ -127,7 +140,9 @@ class TestPanelState(PanelHarness, unittest.TestCase):
         before = len([c for c in self.upstream.calls if "points" in c["path"]])
         self.get_json("/api/panel/state?refresh=1")
         after = len([c for c in self.upstream.calls if "points" in c["path"]])
-        self.assertEqual(after, before + 1)
+        # refresh_quota 现在每账号发 3 个 points 请求：
+        # points_totals（累计自愈）+ points/first-login（当日已扣）+ quota
+        self.assertEqual(after, before + 3)
 
 
 class TestPanelWrites(PanelHarness, unittest.TestCase):
@@ -137,7 +152,8 @@ class TestPanelWrites(PanelHarness, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["logged_in"])
-        self.assertTrue(payload["identity"]["devid"].startswith("web-"))
+        # devid 恒为客户端常量 'web'（风控基线，见 account.new_identity）
+        self.assertEqual(payload["identity"]["devid"], "web")
         saved = json.loads((self.dir / "accounts.json").read_text(encoding="utf-8"))
         entry = [a for a in saved["accounts"] if a["name"] == "new"][0]
         self.assertEqual(entry["identity"]["devid"], payload["identity"]["devid"])
@@ -176,13 +192,37 @@ class TestPanelWrites(PanelHarness, unittest.TestCase):
             self.post("/api/panel/accounts/renew", {"name": "nope"})
         self.assertEqual(ctx.exception.code, 400)
 
-    def test_rebind_identity_changes_devid(self):
-        before = self.gateway.pool.get("a").identity["devid"]
+    def test_account_live_test_reports_reply_and_latency(self):
+        _s, payload = self.post("/api/panel/accounts/test", {"name": "a"})
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(payload["name"], "a")
+        self.assertIn("latency", payload)
+        self.assertTrue(payload["reply"])
+        # 测的是这个号自己的 session，且记了一条 panel_test 用量
+        self.assertTrue(any(c.get("token") == "s1"
+                            for c in self.upstream.calls))
+        kinds = [e["kind"] for e in self.gateway.usage.recent(limit=5)]
+        self.assertIn("panel_test", kinds)
+
+    def test_account_live_test_unknown_account_is_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/panel/accounts/test", {"name": "nope"})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_account_live_test_without_session_says_relogin(self):
+        self.gateway.pool.get("a").session = ""
+        _s, payload = self.post("/api/panel/accounts/test", {"name": "a"})
+        self.assertFalse(payload["ok"])
+        self.assertIn("session", payload["error"])
+
+    def test_rebind_identity_rotates_campus_device_id(self):
+        """rebind 轮换的是 campus_device_id（设备区分位）；devid 恒为客户端常量。"""
+        acc = self.gateway.pool.get("a")
+        before_campus = acc.identity["campus_device_id"]
         _s, payload = self.post("/api/panel/accounts/identity",
                                 {"name": "a", "regenerate": True})
-        after = payload["identity"]["devid"]
-        self.assertNotEqual(before, after)
-        self.assertTrue(after.startswith("web-"))
+        self.assertEqual(payload["identity"]["devid"], "web")
+        self.assertNotEqual(payload["identity"]["campus_device_id"], before_campus)
         self.assertEqual(self.gateway.pool.client.rebinds, ["a"])
 
     def test_identity_inspect_does_not_regenerate(self):
@@ -216,6 +256,31 @@ class TestPanelWrites(PanelHarness, unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.post("/api/panel/accounts/remove", {"name": "nope"})
         self.assertEqual(ctx.exception.code, 400)
+
+    def test_onboarding_single_account(self):
+        self.upstream.onboarding_tasks["s1"] = {"first_message": True}
+        _s, payload = self.post("/api/panel/onboarding", {"name": "a"})
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["claimed_points"], 9500)
+        self.assertEqual(len(payload["results"]), 1)
+        result = payload["results"][0]
+        self.assertEqual(result["name"], "a")
+        self.assertEqual(result["skipped"], ["first_message"])
+        self.assertEqual(len(result["claimed"]), 7)
+        self.assertEqual(result["earned"], 10000)
+        self.assertIn("state", payload)
+
+    def test_onboarding_all_accounts(self):
+        self.gateway.pool.add_account("b", session="s2")
+        self.upstream.onboarding_tasks["s1"] = {"first_message": True}
+        _s, payload = self.post("/api/panel/onboarding", {})
+        self.assertTrue(payload["ok"])
+        self.assertEqual([r["name"] for r in payload["results"]], ["a", "b"])
+        self.assertEqual(
+            [r["claimed_points"] for r in payload["results"]],
+            [9500, 10000],
+        )
+        self.assertEqual(payload["claimed_points"], 19500)
 
     def test_unknown_panel_endpoint_404(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -254,6 +319,37 @@ class TestPanelAuth(PanelHarness, unittest.TestCase):
     def test_page_itself_stays_public(self):
         status, _response = self.get("/panel")
         self.assertEqual(status, 200)
+
+
+class TestQuotaAutoRefresh(PanelHarness, unittest.TestCase):
+    """面板 state() 轮询 → _refresh_all(only_stale=True) 走轻量刷新 + 秒级节流。"""
+
+    def test_light_refresh_throttled_per_account(self):
+        panel = self.gateway.panel
+        pool = self.gateway.pool
+        acc = pool.get("a")
+        self.assertTrue(acc.session_valid)
+        calls = []
+        orig = pool.refresh_quota_light
+
+        def counting(a):
+            calls.append(a.name)
+            return orig(a)
+
+        pool.refresh_quota_light = counting
+        try:
+            acc.quota_updated_at = int(time.time())  # 刚刷过 → 跳过
+            panel._refresh_all(only_stale=True)
+            self.assertEqual(calls, [])
+            acc.quota_updated_at = int(time.time()) - 3600  # 过期 → 刷
+            panel._refresh_all(only_stale=True)
+            self.assertEqual(calls, ["a"])
+        finally:
+            pool.refresh_quota_light = orig
+
+    def test_state_reports_refresh_cadence(self):
+        _status, payload = self.get_json("/api/panel/state")
+        self.assertEqual(payload["config"]["panel_quota_refresh_seconds"], 60)
 
 
 if __name__ == "__main__":

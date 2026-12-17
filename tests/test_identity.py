@@ -10,18 +10,22 @@ from tests.support import make_config
 
 
 class TestNewIdentity(unittest.TestCase):
+    def test_devid_matches_the_real_client(self):
+        """风控硬约束：官方客户端（全平台）devid 是固定常量 'web'
+        （electron/xfyun/account-service.js:22）。任何自创格式都是全流量里的异类。"""
+        for mode in ("per_account", "client"):
+            self.assertEqual(new_identity(mode)["devid"], "web")
+
     def test_per_account_mode_is_distinct(self):
+        """设备区分由 campus_device_id 承担（promotions 侧，每机一个）。"""
         first, second = new_identity("per_account"), new_identity("per_account")
-        self.assertNotEqual(first["devid"], second["devid"])
         self.assertNotEqual(first["campus_device_id"], second["campus_device_id"])
-        self.assertTrue(first["devid"].startswith("web-"))
         self.assertTrue(first["campus_device_id"].startswith(C.CAMPUS_DEVICE_ID_PREFIX))
 
     def test_client_mode_mirrors_the_client(self):
         ident = new_identity("client")
         self.assertEqual(ident["devid"], "web")
         self.assertEqual(ident["ua"], C.CLIENT_UA)
-        self.assertEqual(ident["campus_device_id"], "")
 
     def test_identity_has_no_traceid(self):
         """traceid must stay per-request, exactly like the real client."""
@@ -78,11 +82,13 @@ class TestIdentityBinding(unittest.TestCase):
         self.assertEqual(first["devid"], second["devid"])
         self.assertIs(first, second)
 
-    def test_rebind_identity_changes_devid(self):
+    def test_rebind_identity_rotates_campus_device_id(self):
+        """rebind 轮换 campus_device_id；devid 恒为客户端常量 'web'。"""
         acc = Account(name="a")
-        before = self.client.ensure_identity(acc)["devid"]
-        after = self.client.rebind_identity(acc)["devid"]
-        self.assertNotEqual(before, after)
+        before = self.client.ensure_identity(acc)["campus_device_id"]
+        after = self.client.rebind_identity(acc)
+        self.assertEqual(after["devid"], "web")
+        self.assertNotEqual(after["campus_device_id"], before)
 
     def test_identity_survives_serialisation(self):
         acc = Account(name="a", loginid="13800000000", password="pw")

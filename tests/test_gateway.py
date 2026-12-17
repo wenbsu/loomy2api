@@ -105,6 +105,38 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertIn("fake-model", ids)
         self.assertTrue(all(m.get("owned_by") != "alias" for m in payload["data"]))
 
+    def test_refresh_models_releases_account(self):
+        """refresh_models 拿了账号必须 release（之前漏了，在途计数泄漏）。"""
+        self.gateway.pool.inflight.limit = 2
+        self.gateway.refresh_models()
+        self.assertEqual(self.gateway.pool.inflight.snapshot(), {})
+
+    def test_models_refresher_thread_starts(self):
+        """定时刷新线程能启动（2026-10-13：之前根本没有定时刷新）。"""
+        self.gateway.start_models_refresher()
+        t = self.gateway._models_thread
+        self.assertTrue(t.is_alive())
+        self.assertTrue(t.daemon)
+        # 幂等：再调一次不会起第二个
+        self.gateway.start_models_refresher()
+        self.assertIs(self.gateway._models_thread, t)
+        self.gateway._models_stop.set()
+
+    def test_daily_checkin_thread_starts(self):
+        """每日自动签到线程能启动（2026-10-14：之前只有手动按钮）。"""
+        self.gateway.start_daily_checkin()
+        t = self.gateway._checkin_thread
+        self.assertTrue(t.is_alive())
+        self.assertTrue(t.daemon)
+        self.gateway.start_daily_checkin()
+        self.assertIs(self.gateway._checkin_thread, t)
+        self.gateway._checkin_stop.set()
+
+    def test_daily_checkin_disabled_by_config(self):
+        self.gateway.cfg.update({"daily_checkin": "false"})
+        self.gateway.start_daily_checkin()
+        self.assertFalse(hasattr(self.gateway, "_checkin_thread"))
+
     def test_chat_non_stream(self):
         status, body, _ = self.post("/v1/chat/completions", {
             "model": "imodel/fake-model",
@@ -117,8 +149,9 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertEqual(payload["usage"]["points_consumed"], 1)
 
     def test_model_name_is_passed_through_verbatim(self):
-        """No alias table: an unknown name goes upstream as-is (so a typo is a
-        400 from the upstream, not a silent redirect to another model)."""
+        """Unknown names go upstream as-is, apart from the two documented
+        DeepSeek aliases in resolve_model (deepseek-v4.1-flash,
+        deepseek-v4.1-flash-1017)."""
         _s, body, _ = self.post("/v1/chat/completions", {
             "model": "gpt-4o-mini", "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(json.loads(body)["model"], "gpt-4o-mini")
@@ -126,7 +159,60 @@ class GatewayTestCase(_Harness, unittest.TestCase):
     def test_missing_model_falls_back_to_default(self):
         _s, body, _ = self.post("/v1/chat/completions", {
             "messages": [{"role": "user", "content": "x"}]})
-        self.assertEqual(json.loads(body)["model"], self.cfg["default_model"])
+        # The configured default is the outward (official) id, and the
+        # response reports it too — the upstream wire id must not leak out.
+        self.assertEqual(self.cfg["default_model"], "deepseek-v4.1-flash-1017")
+        self.assertEqual(json.loads(body)["model"], "deepseek-v4.1-flash-1017")
+
+    def test_response_model_is_outward_id_for_1017(self):
+        # 2026-11-14 newapi model test: requesting the official id must get
+        # the official id back. 2026-12-03: upstream renamed the wire id —
+        # the official id is now the upstream id verbatim (no translation).
+        _s, body, _ = self.post("/v1/chat/completions", {
+            "model": "deepseek-v4.1-flash-1017",
+            "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual(json.loads(body)["model"], "deepseek-v4.1-flash-1017")
+        # ...and upstream really received the official id.
+        last_call = self.upstream.calls[-1]
+        self.assertEqual(last_call["body"]["model"], "deepseek-v4.1-flash-1017")
+
+    def test_response_model_keeps_abbreviated_id_when_asked(self):
+        _s, body, _ = self.post("/v1/chat/completions", {
+            "model": "deepseek-v4-flash-1017",
+            "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual(json.loads(body)["model"], "deepseek-v4-flash-1017")
+        # ...while upstream received the translated official id.
+        last_call = self.upstream.calls[-1]
+        self.assertEqual(last_call["body"]["model"], "deepseek-v4.1-flash-1017")
+
+    def test_response_model_reports_real_fallback(self):
+        # Upstream silently serving another model must stay visible —
+        # the response must NOT be papered over with the requested name.
+        self.upstream.serve_model = "spark-x2.6"
+        try:
+            _s, body, _ = self.post("/v1/chat/completions", {
+                "model": "deepseek-v4.1-flash-1017",
+                "messages": [{"role": "user", "content": "x"}]})
+        finally:
+            self.upstream.serve_model = None
+        self.assertEqual(json.loads(body)["model"], "spark-x2.6")
+
+    def test_stream_frames_carry_outward_model(self):
+        _s, body, _ = self.post("/v1/chat/completions", {
+            "model": "deepseek-v4.1-flash-1017", "stream": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        text = body.decode("utf-8")
+        self.assertIn('"model": "deepseek-v4.1-flash-1017"', text)
+        self.assertNotIn("deepseek-v4-flash-1017", text)
+        self.assertIn('"content": "hello"', text)   # content untouched
+        self.assertTrue(text.rstrip().endswith("data: [DONE]"))
+
+    def test_messages_response_model_is_outward_id(self):
+        _s, body, _ = self.post("/v1/messages", {
+            "model": "deepseek-v4.1-flash-1017", "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}]})
+        payload = json.loads(body)
+        self.assertEqual(payload["model"], "deepseek-v4.1-flash-1017")
 
     def test_chat_stream(self):
         _s, body, _ = self.post("/v1/chat/completions", {
@@ -186,6 +272,8 @@ class GatewayTestCase(_Harness, unittest.TestCase):
 
     def test_rotation_on_rejected_session(self):
         # make the pick deterministic: the richest account is tried first
+        # (pin the deterministic strategy — the default is weighted random)
+        self.gateway.cfg["strategy"] = "balance"
         self.gateway.pool.get("a").available = 1000
         self.gateway.pool.get("b").available = 10
         self.upstream.valid_sessions = ["s2"]         # account "a" is now invalid

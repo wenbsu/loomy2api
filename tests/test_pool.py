@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -44,6 +45,8 @@ class TestPool(unittest.TestCase):
             {"name": "poor", "session": "s1", "expireAt": int(time.time()) + 14 * 86400},
             {"name": "rich", "session": "s2", "expireAt": int(time.time()) + 14 * 86400},
         ])
+        # balance 是确定性策略（默认的 weighted 是加权随机，不适合断言单次结果）
+        self.cfg["strategy"] = "balance"
         pool = AccountPool(self.cfg)
         pool.get("poor").available = 10
         pool.get("rich").available = 900
@@ -132,6 +135,107 @@ class TestPool(unittest.TestCase):
         self.assertEqual(acc.requests, 1)
 
 
+    # ---- 2026-10-13 回归：僵尸账号不能杀死整个池 ----
+    def test_ensure_session_valid_no_password_warns_and_allows(self):
+        """session 有效但无密码做提前续期：放行+告警，不抛错。
+
+        实锤：loomy-3147 剩 2.3 天 < 3 天续期阈值，无密码，
+        旧逻辑直接抛 PoolError，等于提前 3 天把好号判死刑，
+        流量全挤到单号上。
+        """
+        self._write([
+            {"name": "zombie", "loginid": "13800000001",
+             "session": "s1", "expireAt": int(time.time()) + 2 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        acc = pool.get("zombie")
+        self.assertTrue(acc.session_valid)
+        self.assertLess(acc.days_left, 3)
+        pool.ensure_session(acc)                      # 不抛错
+        self.assertEqual(pool.acquire().name, "zombie")
+
+    def test_ensure_session_invalid_no_password_raises(self):
+        """session 真过期了且无密码：照样抛错（防御）。"""
+        self._write([
+            {"name": "dead", "loginid": "13800000001",
+             "session": "", "expireAt": 0},
+        ])
+        pool = AccountPool(self.cfg)
+        with self.assertRaises(PoolError):
+            pool.ensure_session(pool.get("dead"))
+
+    def test_acquire_skips_only_sessionless_account(self):
+        """本地 TTL 过期不再是门槛（expire_at 是编的假值）；
+        唯一出局条件是手里没有 session（真实 401 清空后）。"""
+        self._write([
+            {"name": "dead", "session": "",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "stale_ttl", "session": "s9",
+             "expireAt": int(time.time()) - 100},
+            {"name": "alive", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        names = {pool.acquire().name for _ in range(6)}
+        self.assertNotIn("dead", names)          # 没 session：出局
+        self.assertIn("stale_ttl", names)        # TTL 过期：照常轮换
+        self.assertIn("alive", names)
+
+    def test_acquire_failover_loop_on_ensure_failure(self):
+        """_pick 选中但 ensure_session 失败 → 换下一个候选，不抛错。"""
+        from unittest import mock
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        self.cfg["strategy"] = "balance"
+        pool = AccountPool(self.cfg)
+        pool.get("a").available = 9999      # balance 策略必选 a
+        pool.get("b").available = 1
+        real_ensure = pool.ensure_session
+
+        def flaky(acc, **kw):
+            if acc.name == "a":
+                raise PoolError("session dead")
+            return real_ensure(acc, **kw)
+
+        with mock.patch.object(pool, "ensure_session", flaky):
+            self.assertEqual(pool.acquire().name, "b")
+
+    def test_acquire_all_dead_raises(self):
+        from unittest import mock
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        with mock.patch.object(pool, "ensure_session",
+                               side_effect=PoolError("dead")):
+            with self.assertRaises(PoolError):
+                pool.acquire()
+
+    def test_sticky_expiry_forces_rotation(self):
+        """绑定过期后重新选号：强制换号，不回旧号（2026-10-13 主人要轮换）。"""
+        self._write([
+            {"name": "a", "session": "s1",
+             "expireAt": int(time.time()) + 14 * 86400},
+            {"name": "b", "session": "s2",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        pool.sticky.ttl = 0.05          # 50ms，快速过期
+        acc1 = pool.acquire(session_key_value="c-1")
+        pool.release(acc1)
+        time.sleep(0.1)                # 绑定过期
+        acc2 = pool.acquire(session_key_value="c-1")
+        pool.release(acc2)
+        # 必须换号：a→b 或 b→a，不许原地踏步
+        self.assertNotEqual(acc2.name, acc1.name)
+
+
+
 class TestSessionLifecycle(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -141,12 +245,14 @@ class TestSessionLifecycle(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_expiring_session_triggers_relogin(self):
+    def test_aged_session_triggers_relogin(self):
+        """有密码的号按「役龄 >= session_renew_days」主动重登（不再看假 TTL）。"""
         from tests.support import write_accounts
 
         write_accounts(self.dir / "accounts.json", [
             {"name": "a", "loginid": "13800000001", "password": "pw",
-             "session": "stale", "expireAt": int(time.time()) + 3600},   # < 3 days
+             "session": "stale", "obtainedAt": int(time.time()) - 11 * 86400,
+             "expireAt": int(time.time()) + 3 * 86400},
         ])
         pool = AccountPool(self.cfg)
 
@@ -182,7 +288,7 @@ class TestSessionLifecycle(unittest.TestCase):
         pool = AccountPool(self.cfg)
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 return {"balance": 5, "daily_balance": 6, "available": 11}
 
         pool.gateway = FakeGateway()
@@ -200,13 +306,95 @@ class TestSessionLifecycle(unittest.TestCase):
         pool = AccountPool(self.cfg)
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 raise UpstreamError("nope", 401)
 
         pool.gateway = FakeGateway()
         pool.tick()
         self.assertFalse(pool.get("a").session_valid)
 
+    @unittest.skipIf(os.name == "nt",
+                     "Windows chmod does not expose POSIX 0600 mode")
+    def test_save_sets_owner_only_permissions(self):
+        import stat
+        from tests.support import write_accounts
+
+        write_accounts(self.dir / "accounts.json", [
+            {"name": "a", "session": "s", "password": "pw",
+             "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        pool.save(force=True)
+        mode = stat.S_IMODE(os.stat(self.dir / "accounts.json").st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_refresh_quota_light_single_upstream_call(self):
+        from tests.support import write_accounts
+
+        write_accounts(self.dir / "accounts.json", [
+            {"name": "a", "session": "s", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+        calls = []
+
+        class FakeGateway:
+            # 注意：故意不定义 points_totals / points_first_login ——
+            # 轻量刷新要是敢调它们，这里直接 AttributeError 炸掉
+            def quota(self, session, proxy=None):
+                calls.append(session)
+                return {"balance": 5, "daily_balance": 6, "available": 11}
+
+        pool.gateway = FakeGateway()
+        acc = pool.get("a")
+        pool.refresh_quota_light(acc)
+        self.assertEqual(calls, ["s"])
+        self.assertEqual((acc.balance, acc.daily_balance, acc.available), (5, 6, 11))
+        self.assertTrue(acc.quota_updated_at > 0)
+
+    def test_refresh_quota_light_failure_keeps_stale(self):
+        from loomy2api.upstream import UpstreamError
+        from tests.support import write_accounts
+
+        write_accounts(self.dir / "accounts.json", [
+            {"name": "a", "session": "s", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+
+        class FakeGateway:
+            def quota(self, session, proxy=None):
+                raise UpstreamError("boom", 500)
+
+        pool.gateway = FakeGateway()
+        acc = pool.get("a")
+        pool.refresh_quota_light(acc)
+        # 失败不更新时间戳 → 下次轮询会重试，而不是静默认旧值
+        self.assertEqual(acc.quota_updated_at, 0)
+        self.assertIsNone(acc.available)
+
+    def test_refresh_quota_full_updates_heavy_fields(self):
+        from tests.support import write_accounts
+
+        write_accounts(self.dir / "accounts.json", [
+            {"name": "a", "session": "s", "expireAt": int(time.time()) + 14 * 86400},
+        ])
+        pool = AccountPool(self.cfg)
+
+        class FakeGateway:
+            def points_totals(self, session, proxy=None):
+                return {"points_used": 42}
+
+            def points_first_login(self, session, proxy=None):
+                return {"data": {"dailyConsumed": 7}}
+
+            def quota(self, session, proxy=None):
+                return {"balance": 5, "daily_balance": 6, "available": 11}
+
+        pool.gateway = FakeGateway()
+        acc = pool.get("a")
+        pool.refresh_quota(acc)
+        self.assertEqual(acc.points_used, 42)
+        self.assertEqual(acc.daily_consumed, 7)
+        self.assertEqual(acc.available, 11)
 
 if __name__ == "__main__":
     unittest.main()

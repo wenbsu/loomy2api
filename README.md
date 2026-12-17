@@ -30,6 +30,7 @@ renewal.
 | Accounts | pool with `balance` · `round_robin` · `lru` strategies, per-account cooldown, automatic retry on another account, quota tracking |
 | Identity | every account gets its own bound device identity (`devid` + promotions device id) generated at first login and reused on every renewal |
 | Sessions | password login, SMS login, desktop-client session import, automatic renewal before the 14-day expiry |
+| Onboarding | `loomy2api onboarding [name ...]` or the panel button claims all 8 newbie tasks (10,000 points total); idempotent pure API claim, skips completed tasks, and spends no model tokens |
 | Ops | `/health`, `/v1/points`, `/v1/admin/accounts`, request log with model / tokens / `points_consumed` / latency |
 | Security | optional API-key gate for the gateway itself; secrets stay out of git |
 
@@ -404,6 +405,7 @@ loomy2api remove <name>
 loomy2api login [name …]        log in / force-refresh sessions
 loomy2api sms <phone>           send an SMS code (SMS login path)
 loomy2api verify <name> <phone> <code> <msgid>
+loomy2api onboarding [name ...] claim the 8 newbie tasks (10,000 points total)
 loomy2api identity <name> [--rebind]   show / rebind the device identity
 loomy2api models                list the upstream catalogue
 loomy2api quota                 per-account points

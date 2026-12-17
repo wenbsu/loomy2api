@@ -14,6 +14,103 @@
 
 ---
 
+## 🚀 最新优化（2026-10 批次）
+
+> 本轮聚焦「多账号真的在轮换 + 长任务不再被掐断 + 面板数据可信」。
+
+### 1. 🔴 修复「多账号不轮换」—— 粘性会话永久锁死
+
+**根因一（主因）**：`session_key` 用「system + **首条** user」派生会话键。
+但通用客户端（Claude Code / Cline 等）**每轮都重发完整历史**，首条 user 永远不变
+→ 键不变 → 粘性永久命中同一账号（TTL 30min 还每次刷新）
+→ **多账号池退化成单账号**（实测请求分布 779:13）。
+
+改为取「**最后一条** user」派生：多轮对话每轮内容在变，键跟着变；
+同一条消息的重试仍得同键（**粘性只对重试生效，这正是它该干的**）。
+显式 `conversation_id` 优先级不变。
+
+**根因二**：`weighted` 的额度因子保持为**余额占比**（`credit_ratio`），
+额度多的账号权重高、优先扛流量；闲置补偿（`IDLE_SATURATE_SECONDS=300s`）
+让刚用过的账号短暂靠后，避免单账号被连续打爆，也给其他账号接流量和续期的窗口。
+
+**验证**：多轮对话三轮 key 互不相同；同一消息重试 key 相同 ✓；
+额度多者权重 14.0 > 额度少者 8.5（比值 1.65）✓
+
+### 2. ⏱️ 非流式长任务：上游 ~60s 就 504 → 内部转流式取数再聚合
+
+**根因（日志实锤，不是 Cloudflare）**：上游对长时间无响应的**非流式**请求会在
+~60s 返回 504；而**同一模型的流式**调用能跑几分钟（实测 32000 tok / 212s 成功）。
+
+- 新增 `_chat_stream_to_json()`：非流式长任务内部改用 `stream=True` 调上游，
+  边收 SSE 边聚合（content / reasoning_content / tool_calls / usage / finish_reason），
+  最后拼回 OpenAI 非流式 JSON —— **客户端完全无感**；
+- 触发条件：`max_tokens ≥ keepalive_min_tokens`（默认 1500）；
+- `/v1/messages`（Claude Code 走这条）同样处理：chunked 保活 + 流式聚合
+  → `openai_to_anthropic()` 转回 Anthropic 格式；上游错误体原样透传。
+
+### 3. 📊 用量台账：落盘 + 五档时间窗口
+
+- 内存环形缓冲 **500 → 20000** 条，并**逐条追加 JSONL 落盘** ——
+  网关重启频繁，纯内存台账会让「用量」页时不时清零；
+- `summary()` 改为返回**五档窗口**（24小时内 / 当日 / 3天 / 7天 / 30天）的
+  `totals + by_model + by_account`，另附最近 24h 按小时分桶（趋势用）；
+- **不再返回「历史总量」**：总量随环形缓冲截断，数字本身就是错的，还会误导用户
+  —— 用量只看窗口内。
+
+### 4. 🧪 面板额度刷新分级（上游调用 3 次 → 1 次）
+
+新增 `refresh_quota_light()`：只拉一次上游 `quota()`（余额/每日/可用）。
+
+- 面板账号页高频轮询走**轻量刷新**，按 `panel_quota_refresh_seconds`（默认 60s）节流，
+  避免打爆上游；
+- 后台守护线程的**重型全量刷新**（含累计消耗/当日扣分）仍走
+  `quota_refresh_minutes`（默认 30min）；
+- `refresh_quota()` 的尾巴复用轻量实现，保持单一实现、不会两边逻辑漂移；
+- 额度恢复 → 自动解冻「额度耗尽型」硬冷却（不动熔断器）。
+
+### 5. 🔐 安全与隐私加固
+
+- **账号文件权限收紧**：`accounts.json` 含明文 `password` / `session`，
+  落盘后 `os.chmod(0o600)`（默认 umask 会写成 644）；
+- **日志不再记录 query string**：错误日志改记 `self.path.split('?', 1)[0]`，
+  避免把 `?key=<API Key>` 写进日志文件；
+- **被拒绝的请求也落日志**（4xx → WARN / 5xx → ERROR），
+  带 `[req:xxxxxxxx]`，与响应里回传的 `request_id` 能对上。
+
+### 6. 🐛 面板若干「静默失效」修复
+
+- `bootstrapKey()` 只有调用没有定义 → `init()` 执行到此处抛 `ReferenceError` 中断，
+  **10s 自动刷新和 hash 路由切换其实一直是死的**；补上定义（拿不到 Key 也不阻塞初始化）；
+- `doLogin()` 里的 `loadAll()` 同样未定义 → 登录后数据不刷新，改为 `loadView(VIEW)`；
+- 添加账号弹窗三个 pane 初始状态互斥（`paneSms` 漏了 `hidden`，JS 执行前会同时显示
+  「微信扫码」和「手机号登录」）；
+- **微信扫码会话复用**：登录链接页带 `?state=` 进来时**复用**那个会话而不是新建
+  —— 修掉「链接页扫完显示成功、面板向导却一直转圈」；
+- 新增 `tools/audit_dom_ids.py`：比对 JS 引用的 id 与 HTML 实际 id，
+  防同类 `TypeError` 中断 `init()`。
+
+### 7. 🖥️ 面板易用性
+
+- **Token 数量简化显示**：`1500 → 1.5K`、`2.5M`、`1.2B`（跨单位进位正确，
+  悬停看精确值）；
+- **额度新鲜度**：「🕐 3 分钟前更新」，一眼看出数据是不是陈的；
+- **用量页五档时间窗切换**（localStorage 记忆）；
+- **后台作业表格**：间隔 / 上次运行 / 下次倒计时 / 结果 / 成功失败数 +
+  **手动触发**按钮（后端接口一直有，前端原来没有入口）；
+- 日志页：级别下拉（ERROR / WARN及以上 / INFO及以上）+ 关键词搜索 + 清空 +
+  统计（共N行·ERROR·WARN·筛出），按级别着色，`req` 标签独立高亮。
+
+### 8. 🌐 对外暴露：从 Cloudflare 隧道改为直连
+
+SSE 长连接不走 CF 免费隧道，改 **A 记录（灰云 / DNS only）直连源站**，
+Nginx 侧 `proxy_buffering off` + `proxy_request_buffering off` + `proxy_cache off`
++ `gzip off` + `Connection ""` + 读写超时 3600s。
+
+**实测**（经域名 × 3 次）：SSE 最大空档 **196 / 188 / 136 ms，0 次 >500ms**；
+HTTP 层 TTFB **0.065~0.386s**，`/v1/models` 鉴权链路正常。
+
+---
+
 ## 功能一览
 
 | | |
@@ -24,8 +121,32 @@
 | 多账号 | `balance`（默认，按可用积分）· `round_robin`（轮询）· `lru`（最久未用）三种策略；账号级冷却；失败自动换号重试；额度跟踪 |
 | 设备标识 | 每个账号在首次登录时随机生成一套独立设备标识并绑定，之后每次续期都复用它 |
 | 登录态 | 密码登录、短信登录、导入桌面客户端登录态、到期前自动重登 |
+| 新手任务 | `loomy2api onboarding [名字…]` 或面板一键领取 8 项新手任务（合计 10000 积分）；纯 API 直领、幂等重放、跳过已完成项，不消耗模型积分 |
 | 运维 | `/health`、`/v1/points`、`/v1/admin/accounts`，请求日志记录模型 / tokens / 扣分 / 耗时 |
 | 安全 | 可选给网关自己加 API Key；密码等敏感文件默认不进 git |
+
+## 相对上游的增量（借鉴 workbuddy2api-panel 全面优化）
+
+本分支在 [上游](https://github.com/Patrick130306/loomy2api) 基础上做了一轮加固，语义对齐
+[workbuddy2api-panel](https://github.com/xingluoyuankong/workbuddy2api-panel) 的成熟实现：
+
+| 能力 | 说明 |
+|---|---|
+| **三因子加权选号** | 新增 `weighted` 策略（现为默认）：余额占比 ×10 + 闲置补偿 ×1 + 成功率 ×3，取 Top-N 短名单后加权随机抽签。等权重候选先洗牌，避免字典序靠后的账号被饿死。旧的 `balance`（严格最大积分）保留为确定性选项 |
+| **分级冷却** | 不再所有错误一律 `cooldown_seconds`：<br>· `429` → 软冷却，有上游重置墙钟则对齐，否则**有界指数退避**（`soft_rate_base_seconds` 起，封顶 `soft_rate_max_seconds`）；**冷却中重试不再叠加**（这是"越重试越冷、全池推到 2h 封顶"的根因）<br>· `402` → 硬冷却到**次日 04:00**（对齐每日额度重置），额度恢复自动解冻<br>· `404` → 固定短冷却（`not_found_cooldown_seconds`）<br>· `401/403` → 清 session 等重登<br>· `5xx` → **不罚账号**，只累计熔断器 |
+| **模型级冷却** | `429` 带模型时只冷这个模型（`model_cooldowns`），换模型请求照样路由到该账号；该模型再次成功即自动清除负缓存 |
+| **熔断** | 连续 `breaker_threshold` 次上游失败 → 指数加倍封禁（`breaker_cooldown_seconds` → `breaker_cooldown_max_seconds`）；账号下次成功自动复活 |
+| **会话粘性** | `conversation_id → 账号` 绑定，TTL 滚动续期（`sticky_ttl_seconds`），请求失败自动解绑重分配。**客户端不发 `conversation_id` 时**（通用 OpenAI 客户端都不发），用 `system + 首条 user` 的哈希派生稳定键（`d-` 前缀），照样保住多轮上下文 |
+| **在途租约** | 单账号并发占满则跳过（`max_inflight_per_account`，0=不限），避免把单号打爆 |
+| **在线配置热生效** | 面板新增「在线配置」：深合并写回 `config.json`（保留未知键 + 原子替换），**保存即生效**；`host/port/upstream/account_base/log_dir/accounts_file` 会提示需重启 |
+| **首启自举** | 无 `config.json` 时自动生成一份，含 `crypto/rand` 随机 API Key（**只打印一次**，不写日志、不进 git） |
+| **微信扫码登录** | 逆向客户端 `wechat-oauth.js` + `account-service.js` + 解密 `.env.prod`，把客户端唯一的「跳转授权」链路（微信开放平台网站应用扫码 → `loomy://oauth/wechat` 回调）完整实现进面板：真二维码页 + code 换 session + 新微信绑手机即注册 |
+| **安全加固** | API Key 比较改 **常量时间**（SHA-256 + `hmac.compare_digest`，消除计时侧信道）；面板响应加 CSP / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy`（可关） |
+| **可观测** | 每请求一行日志，新增 **TTFB** 与 **token/秒**；`/healthz` 带 `service` 标识与 `healthy/total`，可直接接负载均衡探活 |
+| **面板增强** | 账号状态显示冷却类型（软/硬/熔断）与「N 个模型限流」；卡片显示会话粘性条目数 / 在途数；新增在线配置编辑器 |
+
+> 测试从 115 个增加到 **186 个**（新增 `test_routing.py` / `test_cooldown.py` / `test_config_hot.py` / `test_hardening.py`），
+> 全部离线跑在本地假上游上，不碰真实账号、不消耗积分。
 
 ## 环境要求
 
@@ -57,7 +178,7 @@ python -m loomy2api serve                 # http://127.0.0.1:17890
 ```bash
 curl http://127.0.0.1:17890/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model": "deepseek-v4-flash-0731",
+  -d '{"model": "deepseek-v4.1-flash-1017",
        "messages": [{"role": "user", "content": "你好"}]}'
 ```
 
@@ -66,7 +187,7 @@ from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:17890/v1", api_key="随便填")
 print(client.chat.completions.create(
-    model="deepseek-v4-flash-0731",            # 见 GET /v1/models
+    model="deepseek-v4.1-flash-1017",            # 见 GET /v1/models
     messages=[{"role": "user", "content": "你好"}],
 ).choices[0].message.content)
 ```
@@ -103,7 +224,8 @@ export ANTHROPIC_API_KEY=随便填
 
 | 策略 | 行为 |
 |---|---|
-| `balance`（默认） | 用可用积分最多的账号 |
+| `weighted`（默认） | 三因子加权随机（余额 ×10 + 闲置 ×1 + 成功率 ×3），Top-N 短名单内抽签，防惊群 |
+| `balance` | 用可用积分最多的账号（确定性，单号/测试场景） |
 | `round_robin` | 按顺序轮换 |
 | `lru` | 优先用最久没用的 |
 
@@ -113,13 +235,78 @@ export ANTHROPIC_API_KEY=随便填
 
 ## 网页面板
 
-浏览器打开 <http://127.0.0.1:17890/panel>（直接开根路径也是这个页面）：
+浏览器打开 <http://127.0.0.1:17890/panel>（直接开根路径也是这个页面）。
 
-* 每个账号的积分（可用 = 余额 + 每日额度）、登录态剩余天数、请求数/已扣分、冷却状态、最近错误
-* 添加账号（手机号 + 密码 → 立刻登录；也可以只贴一个 session）
-* 强制续期、禁用/启用、删除
-* **重绑设备标识**（见下一节）
-* 实时日志尾巴，可自动刷新
+**左侧标签导航**（明暗双主题，右上角切换；浅色为纯白底）：
+
+| 标签 | 内容 |
+|---|---|
+| **账号池** | 6 张状态卡（总数/可用/冷却/禁用/可用积分/累计请求）+ 账号表（状态徽标含「软冷却 / 硬冷却 / 熔断 / N 个模型限流」、出口代理、设备标识）+ **添加账号向导**（跳转登录 / 手动填写） |
+| **用量** | 请求级台账：总量卡（请求/成功/失败/token 入出/已扣积分/平均耗时与 TTFB）+ 按模型 + 按账号 + 最近 120 条流水（可清空） |
+| **积分构成** | 逐账号 长期余额 / 每日额度 / 可用合计 / 本次已扣 + 上游最近流水 |
+| **任务中心** | 后台作业状态（登录态守护 / 额度刷新 / 粘性表清理：周期、上次运行、下次、运行次数与失败数、结果）+ 手动「立即执行」+ 新手任务单账号 / 全部账号领取 + 账号池参数速查 |
+| **模型与档位** | 模型目录按倍率排序（x0.1 最省 → x12 最贵），标出上下文长度、能力（推理/工具/视觉/音频）、默认模型 |
+| **代理出口** | 全局代理 + 逐账号代理（可填 `http://` / `socks5://`），显示生效出口与来源；全局代理改完即热生效 |
+| **配置** | 在线编辑 `config.json`，深合并 + 原子写 + 热生效，装配期字段会提示需重启 |
+| **运行日志** | `logs/gateway.log` 尾巴，可自动刷新 |
+
+> 面板是 `web/index.html` + `web/app.js` + `web/login.html` 三个静态资源，零 CDN、零构建。
+> `tools/smoke_panel.cjs` 是前端渲染冒烟测试（假 DOM + 真实后端数据，逐个跑 8 个视图 + 添加向导）。
+
+### 添加账号：三种方式
+
+#### 1. 微信扫码（真·跳转微信官方授权页）
+
+Loomy 客户端唯一的外部授权链路就是**微信开放平台「网站应用」扫码登录**。本分支把它
+完整实现进了面板（逆向自客户端 `electron/xfyun/wechat-oauth.js` +
+`electron/xfyun/account-service.js`，AppID 来自加密的 `resources/.env.prod`）：
+
+```
+点「添加账号」→ 微信扫码 →「打开微信授权页」
+   → 新标签打开 open.weixin.qq.com/connect/qrconnect?appid=wx18d60be432287cf8
+        &redirect_uri=https://loomy.xunfei.cn/oauth/wechat/callback
+        &scope=snsapi_login&state=<我们签发的 state>
+   → 用户微信扫码授权
+   → 微信 302 到 loomy.xunfei.cn/oauth/wechat/callback?code=…&state=…
+   → 把地址栏那条链接粘回面板
+   → POST /api/panel/login/wechat/complete
+        → POST /login/thirdAccount/bind/auth {tcode:{code}, type:"wx"} → {bind, rcode}
+             bind=1（该微信已绑手机）→ POST /login/thirdAccount/bind/skip → session
+             bind=0（新微信）        → bind/sendMsg + bind/checkCode 绑手机 → session
+   → 落盘 + 热加载进池
+```
+
+**为什么必须手动粘一次链接**（这不是偷懒，是微信的限制）：
+
+* 微信开放平台只校验 redirect_uri 的**域名**（登记的是 `loomy.xunfei.cn`），
+  **不校验路径** —— 实测 `https://loomy.xunfei.cn/<任意路径>` 都能正常出二维码；
+* 但 `https://loomy.xunfei.cn@127.0.0.1:17890/…` 这类 userinfo 绕过变体**一律被拒**
+  （已实测），所以回调落不到本机；
+* `https://loomy.xunfei.cn/oauth/wechat/callback` 线上是 **404**（官方客户端把这一页塞进
+  Electron `BrowserWindow`，在 `will-redirect` 里拦截拿 code、并 `preventDefault()`
+  不真的加载），所以 code 只出现在浏览器地址栏 → 只能由用户粘回来。
+
+官方客户端能做到全自动，是因为它**自己就是个浏览器**；网关进程做不到，除非你在
+`loomy.xunfei.cn` 域下有自己的页面。粘一次链接是这个约束下的最优解。
+
+#### 2. 短信验证码（面板内直接做）
+
+手机号 → 发验证码 → 输 6 位码 → 完成（登录即注册）。不跳转。
+
+#### 3. 手动填写
+
+手机号+密码（需先在讯飞账号中心设一次）/ 直接贴 session / 指定出口代理。
+
+对应的接口：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/panel/login/wechat/start` | 生成微信扫码授权链接（返回 state + url + hint） |
+| POST | `/api/panel/login/wechat/complete` | 粘回回调链接 → 换 session，或返回 `needs_phone` |
+| POST | `/api/panel/login/wechat/bind/send` | 新微信绑手机：发验证码 |
+| POST | `/api/panel/login/wechat/bind/submit` | 新微信绑手机：验码 → 完成注册 + 登录 |
+| POST | `/api/panel/login/start` `/send` `/submit` | 短信链路（面板内） |
+| GET | `/api/panel/login/poll?state=` | 会话状态：`{done,status,account,error}` |
 
 如果配置了 `api_keys`，面板的接口就需要这个 Key（页面本身保持公开，方便你填 Key），
 Key 存在浏览器 localStorage 里。
@@ -161,23 +348,31 @@ Key 存在浏览器 localStorage 里。
 
 ## 模型清单
 
-上游 `/models` 返回什么就暴露什么——模型名**原样使用**，没有别名表（只剥掉 `provider/` 前缀）。
-一个实测出来的行为要注意：**上游自己对不认识的模型名会静默回落到 `deepseek-v4-flash-0731`**
-（传 `gpt-4o-mini` 会返回 HTTP 200，但回包 `model` 是 `deepseek-v4-flash-0731`），
+上游 `/models` 返回什么就暴露什么——模型名基本原样使用（只剥掉 `provider/` 前缀），
+除下表注释的两处“上游自己写错了”的显示纠正外。
+一个实测出来的行为要注意：**上游自己对不认识的模型名会静默回落到默认模型 `spark-x2.6`**
+（传 `gpt-4o-mini` 会返回 HTTP 200，但回包 `model` 是 `spark-x2.6`；2026-11-14 实测，
+旧默认 `deepseek-v4-flash-0731` 已下线，点它同样回落到 `spark-x2.6`），
 所以写错名字不会报错，要看回包里的 `model` 字段确认实际用了哪个。
-典型清单（倍率就是扣分系数，`spark-x` 的 x0.1 最省）：
+典型清单（倍率就是扣分系数，`spark-x2.6` 限时免费 x0.0 最省；2026-11-14 上游实测）：
 
 | id | 倍率 | 说明 |
 |---|---|---|
-| `spark-x` | x0.1 | Spark X2.5，文本 + 推理 |
+| `spark-x2.6` | x0.0 | Spark X2.6 正式版，限时免费，文本 + 推理 |
 | `GLM-5.3-Flash` | x0.8 | 视觉 / 视频 / 工具 |
 | `qwen3.8-flash` | x0.8 | 视觉 / 视频 / 工具 |
-| `deepseek-v4-flash-0731` | x3.0 | 1M 上下文，支持工具 |
+| `deepseek-v4.1-flash-1017` | x2.0 | DeepSeek V4.1 Flash 1017，1M 上下文，支持工具 |
+| `deepseek-v4.1-flash` | x2.0 | DeepSeek V4.1 Flash，1M 上下文，支持工具 |
 | `mimo-v2.5` | x3.3 | 音频 / 图像 / 视频 |
-| `MiniMax-M3` | x4.0 | 视觉 / 视频 |
-| `Kimi-k2.6` | x6.5 | 视觉 / 视频 |
-| `qwen-3.8-max` | x12.0 | 最强也最贵 |
 | `Hy-Image-3.5-preview`、`doubao-seedream-5-lite`、`qwen-image-3.0-pro` | — | 生图 |
+| `auto` | — | 自动 · 均衡（上游自动选模型） |
+
+注意 1017 的 id 有两套写法：DeepSeek 官方的 id 是 `deepseek-v4.1-flash-1017`
+（2026-10-17 发布的 V4.1 Flash 快照，552B；V4 那条线的快照是 0731，284B），
+Loomy 上游 API 里把它简写成 `deepseek-v4-flash-1017`（名字仍写 V4.1）。网关对外
+（`/v1/models`、面板）用官方 id `deepseek-v4.1-flash-1017`，收到请求时再翻回上游
+简写 id；直接写简写 id 也能调通。另见 `loomy2api/constants.py` 与
+`Gateway.resolve_model` 里的别名注释。
 
 ## 配置
 
@@ -194,7 +389,11 @@ Key 存在浏览器 localStorage 里。
 | `LOOMY_DEFAULT_MODEL` | 兜底模型 |
 | `LOOMY_ACCOUNTS_FILE` / `LOOMY_LOG_DIR` | 状态文件位置 |
 | `LOOMY_PROXY` | 如 `http://127.0.0.1:7877`（默认直连） |
-| `LOOMY_STRATEGY` | `balance` / `round_robin` / `lru` |
+| `LOOMY_STRATEGY` | `weighted` / `balance` / `round_robin` / `lru` |
+| `LOOMY_PICK_TOP_N` | 加权选号短名单大小（默认 5） |
+| `LOOMY_STICKY_TTL` | 会话粘性 TTL 秒（0 = 关闭） |
+| `LOOMY_MAX_INFLIGHT` | 单账号在途上限（0 = 不限） |
+| `LOOMY_SECURITY_HEADERS` | `0` 关闭面板 CSP 等安全响应头 |
 
 ### 给网关加把锁
 
@@ -350,9 +549,14 @@ docker compose logs -f
 | Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:17890`、`ANTHROPIC_API_KEY=<随便>` |
 | curl | 见上面「快速开始」 |
 
-模型名直接用上游 id（见 `/v1/models`，比如 `deepseek-v4-flash-0731`、`spark-x`、`Kimi-k2.6`）。
-网关**不做任何映射**，名字原样转发（只剥掉 `provider/` 前缀）；注意上游自己对不认识的模型名会
+模型名用 `/v1/models` 里列出的官方 id（比如 `deepseek-v4.1-flash-1017`、`spark-x2.6`、
+`deepseek-v4.1-flash`）。除上面写明的两处显示翻译外（`DeepSeek-V4.1-Flash` 对外显示为小写
+`deepseek-v4.1-flash`、1017 对外显示官方 id），名字原样转发
+（只剥掉 `provider/` 前缀）；注意上游自己对不认识的模型名会
 静默回落到默认模型，所以怀疑没生效时看回包的 `model` 字段。
+回包的 `model` 字段按对外 id 显示：上游按请求服务时，回包写你请求的官方 id
+（而不是上游内部的简写 id）；上游静默回落到别的模型时，回包如实写被服务的
+模型，不会拿请求名盖住回落——下游按回包 model 做一致性检查时才能测出真回落。
 
 ### 7. 升级与备份
 
@@ -383,6 +587,7 @@ loomy2api remove <名字>
 loomy2api login [名字…]          登录 / 强制续期
 loomy2api sms <手机号>           发短信验证码（短信登录第一步）
 loomy2api verify <名字> <手机号> <验证码> <msgid>
+loomy2api onboarding [名字…]     领取 8 项新手任务（合计 10000 积分）
 loomy2api identity <名字> [--rebind]   查看 / 重绑设备标识
 loomy2api models                列出上游模型
 loomy2api quota                 各账号积分
