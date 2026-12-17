@@ -1110,7 +1110,14 @@ async function pgRun() {
           if (p2 === '[DONE]') continue;
           let j2; try { j2 = JSON.parse(p2); } catch (e) { continue; }
           if (j2.usage) usage = j2.usage;
-          const d = ((j2.choices || [{}])[0]).delta || {};
+          if (j2.error) {
+            const err = j2.error;
+            throw new Error(typeof err === 'string' ? err
+              : (err.message || 'upstream stream error'));
+          }
+          const choice = (Array.isArray(j2.choices) && j2.choices.length)
+            ? (j2.choices[0] || {}) : {};
+          const d = choice.delta || {};
           if (d.reasoning_content) { reason += d.reasoning_content;
             const re = $('pgReason'); re.style.display = 'block';
             re.textContent = '🤔 思考：' + reason; }
@@ -1119,7 +1126,7 @@ async function pgRun() {
             if (tc.function && tc.function.name) toolName = tc.function.name;
             if (tc.function && tc.function.arguments) toolArgs += tc.function.arguments;
           }
-          if (((j2.choices || [{}])[0]).finish_reason) finish = ((j2.choices || [{}])[0]).finish_reason;
+          if (choice.finish_reason) finish = choice.finish_reason;
         }
       }
       showPgResult(
